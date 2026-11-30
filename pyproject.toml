@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nuist-vpn-linux"
+version = "0.2.0"
+description = "Lightweight, zero-dependency Arch Linux CLI client for NUIST Enlink SSL VPN"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+nuist-vpn = "nuist_vpn.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["nuist_vpn*"]
