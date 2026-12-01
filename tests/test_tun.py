@@ -274,5 +274,73 @@ class TunTests(unittest.IsolatedAsyncioTestCase):
                 ("ip", "link", "set", "dev", "nuist0", "mtu", "1400", "up"),
                 ("ip", "-4", "route", "replace", "198.51.100.2/32", "dev", "nuist0", "src", "192.0.2.1"),
                 ("ip", "-4", "route", "replace", "10.255.0.0/16", "dev", "nuist0", "src", "192.0.2.1"),
+                (
+                    "ip",
+                    "-4",
+                    "route",
+                    "replace",
+                    "198.51.100.2/32",
+                    "dev",
+                    "nuist0",
+                    "src",
+                    "192.0.2.1",
+                    "table",
+                    "51822",
+                ),
+                ("ip", "-4", "rule", "add", "to", "198.51.100.2/32", "lookup", "51822", "pref", "100"),
+                (
+                    "ip",
+                    "-4",
+                    "route",
+                    "replace",
+                    "10.255.0.0/16",
+                    "dev",
+                    "nuist0",
+                    "src",
+                    "192.0.2.1",
+                    "table",
+                    "51822",
+                ),
+                ("ip", "-4", "rule", "add", "to", "10.255.0.0/16", "lookup", "51822", "pref", "100"),
+                ("ip", "-4", "rule", "del", "to", "10.255.0.0/16", "lookup", "51822", "pref", "100"),
+                ("ip", "-4", "rule", "del", "to", "198.51.100.2/32", "lookup", "51822", "pref", "100"),
+            ],
+        )
+
+    async def test_run_linux_tunnel_can_disable_policy_routing(self) -> None:
+        writer = Mock()
+        writer.get_extra_info.side_effect = {
+            "ssl_object": Mock(context=ssl.create_default_context()),
+            "peername": ("203.0.113.4", 443),
+        }.get
+
+        @contextmanager
+        def fake_tun(_template: str = "nuist%d"):
+            yield 42, "nuist0"
+
+        run_cmds: list[tuple[str, ...]] = []
+
+        async def fake_ip(cmd: tuple[str, ...]) -> None:
+            run_cmds.append(cmd)
+
+        with patch("nuist_vpn.tun.sys.platform", "linux"), patch(
+            "nuist_vpn.tun._open_tun", fake_tun
+        ), patch("nuist_vpn.tun._run_ip_command", side_effect=fake_ip), patch(
+            "nuist_vpn.tun._relay", new=AsyncMock(return_value=None)
+        ):
+            await run_linux_tunnel(
+                asyncio.StreamReader(),
+                writer,
+                SessionConfig(ipv4=_CLIENT),
+                normalize_targets(["198.51.100.2"]),
+                policy_route=False,
+            )
+
+        self.assertEqual(
+            run_cmds,
+            [
+                ("ip", "-4", "address", "add", "192.0.2.1/32", "dev", "nuist0"),
+                ("ip", "link", "set", "dev", "nuist0", "mtu", "1400", "up"),
+                ("ip", "-4", "route", "replace", "198.51.100.2/32", "dev", "nuist0", "src", "192.0.2.1"),
             ],
         )

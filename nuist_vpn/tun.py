@@ -40,6 +40,8 @@ DEFAULT_KEEPALIVE_INTERVAL = 3.0
 DEFAULT_DEAD_PEER_TIMEOUT = 15.0
 DEFAULT_CONNECT_TIMEOUT = 15.0
 DEFAULT_AUTH_ATTEMPTS = 5
+DEFAULT_POLICY_TABLE = 51822
+DEFAULT_POLICY_PRIORITY = 100
 
 
 class TunnelTimeoutError(TimeoutError):
@@ -60,6 +62,9 @@ class TunnelOptions:
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT
     auth_attempts: int = DEFAULT_AUTH_ATTEMPTS
     interface_template: str = "nuist%d"
+    policy_route: bool = True
+    policy_table: int = DEFAULT_POLICY_TABLE
+    policy_priority: int = DEFAULT_POLICY_PRIORITY
 
 
 def normalize_targets(raw_targets: Sequence[str | IPv4Address | IPv4Network]) -> tuple[IPv4Network, ...]:
@@ -246,6 +251,9 @@ async def connect_and_run_tunnel(
             keepalive_interval=options.keepalive_interval,
             dead_peer_timeout=options.dead_peer_timeout,
             interface_template=options.interface_template,
+            policy_route=options.policy_route,
+            policy_table=options.policy_table,
+            policy_priority=options.policy_priority,
             on_session_ready=on_session_ready,
             stop_event=stop_event,
         )
@@ -265,6 +273,9 @@ async def run_linux_tunnel(
     keepalive_interval: float = DEFAULT_KEEPALIVE_INTERVAL,
     dead_peer_timeout: float = DEFAULT_DEAD_PEER_TIMEOUT,
     interface_template: str = "nuist%d",
+    policy_route: bool = True,
+    policy_table: int = DEFAULT_POLICY_TABLE,
+    policy_priority: int = DEFAULT_POLICY_PRIORITY,
     on_session_ready: Callable[[SessionConfig, str], Awaitable[None]] | None = None,
     stop_event: asyncio.Event | None = None,
 ) -> None:
@@ -279,26 +290,38 @@ async def run_linux_tunnel(
             raise ValueError(f"Target route {net} contains the assigned TUN address {assigned}")
 
     with _open_tun(interface_template) as (fd, interface):
-        await _configure_interface(interface, assigned, targets, mtu)
-        logger.info(
-            "TUN interface %s is up (ip=%s, mtu=%d, routes=%s)",
+        installed_rules = await _configure_interface(
             interface,
             assigned,
-            mtu,
-            ", ".join(str(n) for n in targets),
-        )
-        if on_session_ready is not None:
-            await on_session_ready(session_cfg, interface)
-        await _relay(
-            fd,
-            reader,
-            writer,
-            assigned,
             targets,
-            keepalive_interval=keepalive_interval,
-            dead_peer_timeout=dead_peer_timeout,
-            stop_event=stop_event,
+            mtu,
+            policy_route=policy_route,
+            policy_table=policy_table,
+            policy_priority=policy_priority,
         )
+        try:
+            logger.info(
+                "TUN interface %s is up (ip=%s, mtu=%d, routes=%s, policy_rules=%d)",
+                interface,
+                assigned,
+                mtu,
+                ", ".join(str(n) for n in targets),
+                len(installed_rules),
+            )
+            if on_session_ready is not None:
+                await on_session_ready(session_cfg, interface)
+            await _relay(
+                fd,
+                reader,
+                writer,
+                assigned,
+                targets,
+                keepalive_interval=keepalive_interval,
+                dead_peer_timeout=dead_peer_timeout,
+                stop_event=stop_event,
+            )
+        finally:
+            await _cleanup_policy_rules(installed_rules)
 
 
 async def _configure_interface(
@@ -306,7 +329,11 @@ async def _configure_interface(
     assigned: IPv4Address,
     targets: tuple[IPv4Network, ...],
     mtu: int,
-) -> None:
+    *,
+    policy_route: bool = True,
+    policy_table: int = DEFAULT_POLICY_TABLE,
+    policy_priority: int = DEFAULT_POLICY_PRIORITY,
+) -> list[tuple[str, ...]]:
     commands: list[tuple[str, ...]] = [
         ("ip", "-4", "address", "add", f"{assigned}/32", "dev", interface),
         ("ip", "link", "set", "dev", interface, "mtu", str(mtu), "up"),
@@ -317,6 +344,50 @@ async def _configure_interface(
         )
     for cmd in commands:
         await _run_ip_command(cmd)
+
+    installed_rules: list[tuple[str, ...]] = []
+    if not policy_route:
+        return installed_rules
+
+    # High-priority policy rules ensure target traffic enters `nuist0` even when
+    # FlClash / mihomo / sing-box TUN installs its own ip-rule table.
+    table_str = str(policy_table)
+    pref_str = str(policy_priority)
+    try:
+        for net in targets:
+            await _run_ip_command(
+                (
+                    "ip",
+                    "-4",
+                    "route",
+                    "replace",
+                    str(net),
+                    "dev",
+                    interface,
+                    "src",
+                    str(assigned),
+                    "table",
+                    table_str,
+                )
+            )
+            rule_spec = ("to", str(net), "lookup", table_str, "pref", pref_str)
+            await _run_ip_command(("ip", "-4", "rule", "add", *rule_spec))
+            installed_rules.append(rule_spec)
+    except (OSError, TimeoutError) as exc:
+        logger.warning(
+            "Policy routing setup failed (%s); falling back to main table routes.",
+            exc,
+        )
+        await _cleanup_policy_rules(installed_rules)
+        installed_rules.clear()
+
+    return installed_rules
+
+
+async def _cleanup_policy_rules(installed_rules: list[tuple[str, ...]]) -> None:
+    for rule_spec in reversed(installed_rules):
+        with suppress(OSError, TimeoutError):
+            await _run_ip_command(("ip", "-4", "rule", "del", *rule_spec))
 
 
 async def _run_ip_command(cmd: tuple[str, ...]) -> None:
