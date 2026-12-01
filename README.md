@@ -102,13 +102,13 @@ python -m nuist_vpn connect --dry-run --gateway-ip 202.195.225.220
 ```text
 nuist_vpn/
 ├── crypto.py       # 纯标准库 AES-128-CBC + PKCS#7（反转密钥作为 IV）
-├── protocol.py     # Enlink TLS 鉴权包、会话 TLV 配置、数据帧与保活编解码
-├── controller.py   # 控制器 HTTPS 客户端（密钥、验证码、登录、规则、虚 IP 上报、保活校验、登出）
 ├── captcha.py      # 验证码 PNG 落盘与纯标准库 ANSI 半块终端预览
-├── tun.py          # Linux TUN 创建、多路由 + 高优先级 ip rule、单写者锁、死链检测、TLS 握手探测
+├── controller.py   # 控制器 HTTPS 客户端（密钥、验证码、登录、规则、虚 IP 上报、保活校验、登出）
+├── tunnel.py       # 统一 Enlink TLS 协议编解码、鉴权、保活死链检测与单一隧道传输层
+├── tun.py          # Linux TUN 适配器（多路由 + 高优先级 ip rule 自动清理）
 ├── netstack.py     # 纯标准库用户态 IPv4/TCP/UDP(DNS) 协议栈（免 root、跨平台）
 ├── proxy.py        # 本地 TCP 端口转发（-L）与 RFC 1928 SOCKS5 服务端（-D）
-└── cli.py          # 命令行入口（check / connect / proxy）、交互登录、自动重连与信号处理
+└── cli.py          # 统一重连调度器与命令行入口（check / connect / proxy）
 ```
 
 ---

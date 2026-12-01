@@ -9,7 +9,7 @@ import logging
 import os
 import signal
 import sys
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from ipaddress import IPv4Address
 
 from nuist_vpn import __version__
@@ -26,574 +26,264 @@ from nuist_vpn.controller import (
     UnsupportedPolicyError,
     detect_fake_ip,
 )
-from nuist_vpn.netstack import UserspaceTunnel
-from nuist_vpn.protocol import SessionConfig, TunnelAuthError
-from nuist_vpn.proxy import (
-    parse_bind_address,
-    parse_forward_spec,
-    start_socks5_server,
-    start_tcp_forwarder,
-)
-from nuist_vpn.tun import (
+from nuist_vpn.netstack import UserspaceNetStack
+from nuist_vpn.proxy import parse_bind_address, parse_forward_spec, start_socks5_server, start_tcp_forwarder
+from nuist_vpn.tun import DEFAULT_MTU, normalize_targets, run_tun_on_tunnel
+from nuist_vpn.tunnel import (
     DEFAULT_DEAD_PEER_TIMEOUT,
     DEFAULT_KEEPALIVE_INTERVAL,
-    DEFAULT_MTU,
-    TunnelOptions,
+    EnlinkTunnel,
+    TunnelAuthError,
     TunnelTimeoutError,
-    connect_and_run_tunnel,
-    normalize_targets,
-    probe_tls_handshake,
 )
 
 logger = logging.getLogger("nuist_vpn")
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="nuist-vpn",
-        description="Lightweight, zero-dependency CLI client for NUIST Enlink SSL VPN.",
-    )
+    parser = argparse.ArgumentParser(prog="nuist-vpn", description="Zero-dependency NUIST Enlink SSL VPN CLI.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
-
     sub = parser.add_subparsers(dest="command", required=True)
 
-    # `check` subcommand
     p_check = sub.add_parser("check", help="Check DNS, Fake-IP, TLS, and controller reachability")
     _add_gateway_args(p_check)
 
-    # `connect` subcommand (Linux TUN mode + `--dry-run`)
-    p_conn = sub.add_parser("connect", help="Authenticate and start the Linux TUN VPN tunnel")
+    p_conn = sub.add_parser("connect", help="Authenticate and start Linux TUN tunnel (or --dry-run)")
     _add_gateway_args(p_conn)
-    _add_auth_and_keepalive_args(p_conn)
-    p_conn.add_argument(
-        "-t",
-        "--target",
-        action="append",
-        default=[],
-        help="Campus IPv4 address or CIDR to route via VPN (repeatable, e.g. 10.255.252.52)",
-    )
-    p_conn.add_argument(
-        "--mtu",
-        type=int,
-        default=DEFAULT_MTU,
-        help=f"TUN interface MTU (default: {DEFAULT_MTU})",
-    )
-    p_conn.add_argument(
-        "--no-policy-route",
-        action="store_true",
-        help="Do not add high-priority Linux ip-rule entries (use main routing table only)",
-    )
-    p_conn.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Test login, rules fetch, TLS tunnel auth handshake, and logout without creating a TUN device (works on any OS)",
-    )
+    _add_session_args(p_conn)
+    p_conn.add_argument("-t", "--target", action="append", default=[], help="Campus IPv4 or CIDR to route (repeatable)")
+    p_conn.add_argument("--mtu", type=int, default=DEFAULT_MTU, help=f"TUN MTU (default: {DEFAULT_MTU})")
+    p_conn.add_argument("--no-policy-route", action="store_true", help="Disable high-priority Linux ip-rule")
+    p_conn.add_argument("--dry-run", action="store_true", help="Test login, TLS handshake, and logout without TUN")
 
-    # `proxy` subcommand (Rootless, TUN-free userspace TCP port-forward & SOCKS5 — zero FlClash conflict!)
-    p_proxy = sub.add_parser(
-        "proxy",
-        help="Rootless userspace TCP port forwarder (-L) and SOCKS5 proxy (-D); zero TUN/FlClash conflict, works on Linux/Windows/macOS",
-    )
+    p_proxy = sub.add_parser("proxy", help="Rootless TCP port forwarder (-L) and SOCKS5 proxy (-D)")
     _add_gateway_args(p_proxy)
-    _add_auth_and_keepalive_args(p_proxy)
-    p_proxy.add_argument(
-        "-L",
-        "--forward",
-        action="append",
-        default=[],
-        metavar="[BIND_HOST:]BIND_PORT:REMOTE_HOST:REMOTE_PORT",
-        help="Forward a local TCP port to a campus host (repeatable, e.g. -L 2222:10.255.252.52:22)",
-    )
-    p_proxy.add_argument(
-        "-D",
-        "--socks",
-        metavar="[BIND_HOST:]BIND_PORT",
-        help="Start a local SOCKS5 proxy (e.g. -D 127.0.0.1:1080)",
-    )
-
+    _add_session_args(p_proxy)
+    p_proxy.add_argument("-L", "--forward", action="append", default=[], metavar="[BIND:]PORT:HOST:PORT")
+    p_proxy.add_argument("-D", "--socks", metavar="[BIND:]PORT", help="Local SOCKS5 bind address (e.g. 127.0.0.1:1080)")
     return parser
 
 
-def _add_gateway_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--gateway",
-        default=os.environ.get("NUIST_VPN_GATEWAY", DEFAULT_GATEWAY_HOST),
-        help=f"Controller/gateway hostname (default: {DEFAULT_GATEWAY_HOST})",
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=int(os.environ.get("NUIST_VPN_PORT", str(DEFAULT_GATEWAY_PORT))),
-        help=f"Controller/gateway TLS port (default: {DEFAULT_GATEWAY_PORT})",
-    )
-    parser.add_argument(
-        "--gateway-ip",
-        default=os.environ.get("NUIST_VPN_GATEWAY_IP"),
-        help="Optional direct IPv4 to dial while keeping TLS SNI/certificate verification for --gateway",
-    )
+def _add_gateway_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--gateway", default=os.environ.get("NUIST_VPN_GATEWAY", DEFAULT_GATEWAY_HOST))
+    p.add_argument("--port", type=int, default=int(os.environ.get("NUIST_VPN_PORT", str(DEFAULT_GATEWAY_PORT))))
+    p.add_argument("--gateway-ip", default=os.environ.get("NUIST_VPN_GATEWAY_IP"), help="Direct IP (keeps SNI/TLS verify)")
 
 
-def _add_auth_and_keepalive_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "-u",
-        "--user",
-        default=os.environ.get("NUIST_VPN_USER"),
-        help="NUIST unified-auth username (or env NUIST_VPN_USER)",
-    )
-    parser.add_argument(
-        "--keepalive",
-        type=float,
-        default=DEFAULT_KEEPALIVE_INTERVAL,
-        help=f"Keepalive interval in seconds (default: {DEFAULT_KEEPALIVE_INTERVAL})",
-    )
-    parser.add_argument(
-        "--dead-timeout",
-        type=float,
-        default=DEFAULT_DEAD_PEER_TIMEOUT,
-        help=f"Reconnect if no gateway frame arrives for N seconds (default: {DEFAULT_DEAD_PEER_TIMEOUT})",
-    )
-    parser.add_argument(
-        "--no-reconnect",
-        action="store_true",
-        help="Exit immediately instead of reconnecting when the tunnel drops",
-    )
-    parser.add_argument(
-        "--no-ansi-captcha",
-        action="store_true",
-        help="Save captcha PNG to disk without rendering ANSI preview in terminal",
-    )
+def _add_session_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("-u", "--user", default=os.environ.get("NUIST_VPN_USER"), help="NUIST username (or NUIST_VPN_USER)")
+    p.add_argument("--keepalive", type=float, default=DEFAULT_KEEPALIVE_INTERVAL)
+    p.add_argument("--dead-timeout", type=float, default=DEFAULT_DEAD_PEER_TIMEOUT)
+    p.add_argument("--no-reconnect", action="store_true", help="Exit on disconnect instead of reconnecting")
+    p.add_argument("--no-ansi-captcha", action="store_true", help="Save captcha PNG without terminal preview")
 
 
-def _configure_logging(verbose: bool) -> None:
-    level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        datefmt="%H:%M:%S",
-    )
+def _warn_fake_ip(gateway: str, gateway_ip: str | None) -> None:
+    if not gateway_ip and (fake := detect_fake_ip(gateway)):
+        logger.warning("%s resolved to Fake-IP %s (FlClash). Pass --gateway-ip 202.195.225.220 or use flclash-nuist-split.js.", gateway, fake)
 
 
-def _check_and_warn_fake_ip(gateway: str, gateway_ip: str | None) -> None:
-    if gateway_ip:
-        return
-    fake = detect_fake_ip(gateway)
-    if fake:
-        logger.warning(
-            "%s currently resolves to Fake-IP %s (likely FlClash/mihomo). "
-            "Either apply flclash-nuist-split.js or pass --gateway-ip 202.195.225.220.",
-            gateway,
-            fake,
-        )
-
-
-def _install_stop_signals(stop_event: asyncio.Event) -> None:
+def _install_stop_signals(stop: asyncio.Event) -> None:
     loop = asyncio.get_running_loop()
-    for sig_name in ("SIGINT", "SIGTERM"):
-        sig = getattr(signal, sig_name, None)
-        if sig is not None:
+    for name in ("SIGINT", "SIGTERM"):
+        if (sig := getattr(signal, name, None)) is not None:
             try:
-                loop.add_signal_handler(sig, stop_event.set)
+                loop.add_signal_handler(sig, stop.set)
             except NotImplementedError:
                 pass
 
 
-def _prompt_credentials(args: argparse.Namespace) -> tuple[str, str] | None:
-    username = args.user or input("NUIST Username: ").strip()
-    if not username:
-        logger.error("Username cannot be empty.")
-        return None
-    password = os.environ.get("NUIST_VPN_PASSWORD") or getpass.getpass("NUIST Password: ")
-    if not password:
-        logger.error("Password cannot be empty.")
-        return None
-    return username, password
+async def _prompt_captcha(ctrl: EnlinkController, cookie: str, show_ansi: bool) -> str:
+    while True:
+        png = await ctrl.get_captcha(cookie)
+        print(f"\nVerification code required. Image saved to: {save_captcha_png(png)}")
+        if show_ansi:
+            try:
+                print(render_png_ansi(png))
+            except ValueError:
+                pass
+        code = input("Enter captcha (or 'r' to refresh): ").strip()
+        if code and code.lower() != "r":
+            return code
 
 
-async def _interactive_login(
-    controller: EnlinkController,
-    username: str,
-    password: str,
-    *,
-    show_ansi_captcha: bool,
-) -> tuple[LoginSession, TerminalRules]:
-    challenge = await controller.generate_key()
-    captcha_code = ""
+async def _login(ctrl: EnlinkController, args: argparse.Namespace) -> tuple[LoginSession, TerminalRules]:
+    user = args.user or input("NUIST Username: ").strip()
+    pw = os.environ.get("NUIST_VPN_PASSWORD") or getpass.getpass("NUIST Password: ")
+    if not user or not pw:
+        raise ValueError("Username and password are required")
 
-    for attempt in range(1, 6):
+    challenge = await ctrl.generate_key()
+    code = ""
+    for attempt in range(5):
         try:
-            session = await controller.login(username, password, challenge, captcha_code=captcha_code)
+            session = await ctrl.login(user, pw, challenge, captcha_code=code)
             break
         except CaptchaRequiredError:
-            while True:
-                png_bytes = await controller.get_captcha(challenge.session_cookie)
-                saved = save_captcha_png(png_bytes)
-                print(f"\nVerification code required. Image saved to: {saved}")
-                if show_ansi_captcha:
-                    try:
-                        print(render_png_ansi(png_bytes))
-                    except ValueError:
-                        pass
-                entered = input("Enter captcha (or 'r' to refresh): ").strip()
-                if entered.lower() == "r" or not entered:
-                    continue
-                captcha_code = entered
-                break
+            code = await _prompt_captcha(ctrl, challenge.session_cookie, not args.no_ansi_captcha)
         except AuthFailedError as exc:
-            if attempt >= 5:
+            if attempt >= 4 or "验证码" not in str(exc):
                 raise
-            if "验证码" in str(exc):
-                logger.warning("%s — fetching a new captcha...", exc)
-                png_bytes = await controller.get_captcha(challenge.session_cookie)
-                saved = save_captcha_png(png_bytes)
-                print(f"\nCaptcha image saved to: {saved}")
-                if show_ansi_captcha:
-                    try:
-                        print(render_png_ansi(png_bytes))
-                    except ValueError:
-                        pass
-                captcha_code = input("Enter new captcha: ").strip()
-            else:
-                raise
+            logger.warning("%s — refreshing captcha...", exc)
+            code = await _prompt_captcha(ctrl, challenge.session_cookie, not args.no_ansi_captcha)
     else:
         raise AuthFailedError("Too many failed login attempts")
 
-    rules = await controller.get_rules(session)
+    rules = await ctrl.get_rules(session)
     if rules.spa_required:
-        await controller.logout(session)
-        raise UnsupportedPolicyError(
-            "Controller policy reports spa_status=true; this client only supports direct TLS gateways."
-        )
+        await ctrl.logout(session)
+        raise UnsupportedPolicyError("Controller policy requires SPA (spa_status=true)")
     return session, rules
 
 
-async def _cmd_check(args: argparse.Namespace) -> int:
-    _check_and_warn_fake_ip(args.gateway, args.gateway_ip)
-    controller = EnlinkController(args.gateway, args.port, connect_ip=args.gateway_ip)
-    challenge = await controller.generate_key()
-    logger.info(
-        "Controller reachable with verified TLS (%s:%d%s); generateKey OK (key_len=%d).",
-        args.gateway,
-        args.port,
-        f" via {args.gateway_ip}" if args.gateway_ip else "",
-        len(challenge.aes_key),
-    )
-    return 0
-
-
-async def _cmd_connect(args: argparse.Namespace) -> int:
-    if not args.dry_run and not args.target:
-        logger.error("Specify at least one --target IPv4 or CIDR (e.g. --target 10.255.252.52), or use --dry-run.")
-        return 2
-
-    targets = normalize_targets(args.target) if args.target else ()
-    if not args.dry_run and sys.platform != "linux":
-        logger.error(
-            "TUN tunnel mode requires Linux. On %s, use `nuist-vpn proxy -L 2222:10.255.252.52:22` "
-            "or `nuist-vpn connect --dry-run`.",
-            sys.platform,
-        )
-        return 2
-
-    _check_and_warn_fake_ip(args.gateway, args.gateway_ip)
-    creds = _prompt_credentials(args)
-    if creds is None:
-        return 2
-    username, password = creds
-
-    controller = EnlinkController(args.gateway, args.port, connect_ip=args.gateway_ip)
-    session, rules = await _interactive_login(
-        controller,
-        username,
-        password,
-        show_ansi_captcha=not args.no_ansi_captcha,
-    )
+async def _supervise(
+    args: argparse.Namespace,
+    ctrl: EnlinkController,
+    session: LoginSession,
+    rules: TerminalRules,
+    stop: asyncio.Event,
+    serve_tunnel: Callable[[EnlinkTunnel], Awaitable[None]],
+) -> int:
+    """Shared connect -> updateUserSession -> serve -> checkByIds -> backoff-reconnect loop."""
     gw = rules.gateways[0]
-    logger.info(
-        "Authenticated as %s (%s). Gateway: %s:%d (direct_ip=%s, dns=%s, spa=%s)",
-        session.display_name,
-        session.username,
-        gw.hostname,
-        gw.port,
-        gw.direct_ip or "auto",
-        gw.dns or "none",
-        rules.spa_required,
-    )
-
     dial_ip = args.gateway_ip or (gw.direct_ip if detect_fake_ip(gw.hostname) else None)
-
-    if args.dry_run:
-        try:
-            logger.info(
-                "Probing TLS tunnel handshake (%s:%d%s)...",
-                gw.hostname,
-                gw.port,
-                f" via {dial_ip}" if dial_ip else "",
-            )
-            cfg, keepalive_acked = await probe_tls_handshake(
-                gw.hostname,
-                gw.port,
-                session.username,
-                rules.token,
-                connect_ip=dial_ip,
-            )
-            logger.info(
-                "TLS handshake OK -> ipv4=%s mask=%s gw=%s dns=%s ipv6=%s keepalive_reply=%s",
-                cfg.ipv4,
-                cfg.netmask or "-",
-                cfg.gateway_ipv4 or "-",
-                cfg.dns_ipv4 or "-",
-                cfg.ipv6 or "-",
-                "yes" if keepalive_acked else "no",
-            )
-        finally:
-            ok = await controller.logout(session)
-            logger.info("Dry-run complete (logout=%s).", "ok" if ok else "ignored")
-        return 0
-
-    stop_event = asyncio.Event()
-    _install_stop_signals(stop_event)
-
-    options = TunnelOptions(
-        gateway_hostname=gw.hostname,
-        gateway_port=gw.port,
-        connect_ip=dial_ip,
-        targets=targets,
-        mtu=args.mtu,
-        keepalive_interval=args.keepalive,
-        dead_peer_timeout=args.dead_timeout,
-        policy_route=not args.no_policy_route,
-    )
-
     backoff = 1.0
 
-    async def on_ready(cfg: SessionConfig, iface: str) -> None:
-        nonlocal backoff
-        backoff = 1.0
-        logger.info(
-            "Tunnel active on %s -> local=%s mask=%s gw=%s dns=%s",
-            iface,
-            cfg.ipv4,
-            cfg.netmask or "255.255.255.255",
-            cfg.gateway_ipv4 or "-",
-            cfg.dns_ipv4 or "-",
-        )
-        await controller.update_user_session(
-            session,
-            virtual_ipv4=str(cfg.ipv4),
-            virtual_ipv6=str(cfg.ipv6 or ""),
-            gateway=f"{gw.hostname}:{gw.port}",
-        )
-
-    try:
-        while not stop_event.is_set():
-            try:
-                await connect_and_run_tunnel(
-                    options,
-                    session.username,
-                    rules.token,
-                    on_session_ready=on_ready,
-                    stop_event=stop_event,
-                )
-                if stop_event.is_set():
-                    break
-                logger.warning("Gateway closed the tunnel stream.")
-            except TunnelAuthError as exc:
-                logger.error("Gateway rejected session token (%s): %s", exc.code, exc)
-                return 1
-            except (OSError, EOFError, TunnelTimeoutError) as exc:
-                if stop_event.is_set():
-                    break
-                logger.warning("Tunnel interrupted: %s", exc)
-
-            if args.no_reconnect:
-                return 1
-
-            if gw.gateway_id:
-                active = await controller.check_gateways(session, [gw.gateway_id])
-                if not active:
-                    logger.error("Controller reports session is no longer active; please log in again.")
-                    return 1
-
-            logger.info("Reconnecting in %.0fs...", backoff)
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=backoff)
-                break
-            except TimeoutError:
-                pass
-            backoff = min(backoff * 2.0, 15.0)
-    finally:
-        logger.info("Closing session and logging out...")
-        await controller.logout(session)
-
-    return 0
-
-
-async def _cmd_proxy(args: argparse.Namespace) -> int:
-    if not args.forward and not args.socks:
-        logger.error(
-            "Specify at least one -L/--forward (e.g. -L 2222:10.255.252.52:22) "
-            "or -D/--socks (e.g. -D 127.0.0.1:1080)."
-        )
-        return 2
-
-    forward_specs = [parse_forward_spec(s) for s in args.forward]
-    socks_bind = parse_bind_address(args.socks) if args.socks else None
-
-    _check_and_warn_fake_ip(args.gateway, args.gateway_ip)
-    creds = _prompt_credentials(args)
-    if creds is None:
-        return 2
-    username, password = creds
-
-    controller = EnlinkController(args.gateway, args.port, connect_ip=args.gateway_ip)
-    session, rules = await _interactive_login(
-        controller,
-        username,
-        password,
-        show_ansi_captcha=not args.no_ansi_captcha,
-    )
-    gw = rules.gateways[0]
-    campus_dns: IPv4Address | None = None
-    if gw.dns:
+    while not stop.is_set():
+        tunnel: EnlinkTunnel | None = None
         try:
-            campus_dns = IPv4Address(gw.dns)
-        except ValueError:
-            campus_dns = None
-
-    logger.info(
-        "Authenticated as %s (%s). Gateway: %s:%d (direct_ip=%s, campus_dns=%s)",
-        session.display_name,
-        session.username,
-        gw.hostname,
-        gw.port,
-        gw.direct_ip or "auto",
-        campus_dns or "none",
-    )
-
-    stop_event = asyncio.Event()
-    _install_stop_signals(stop_event)
-
-    dial_ip = args.gateway_ip or (gw.direct_ip if detect_fake_ip(gw.hostname) else None)
-    active_tunnel: list[UserspaceTunnel | None] = [None]
-
-    servers: list[asyncio.Server] = []
-    try:
-        for spec in forward_specs:
-            srv = await start_tcp_forwarder(spec, lambda: active_tunnel[0], campus_dns)
-            servers.append(srv)
-            logger.info(
-                "TCP forward listening on %s:%d -> %s:%d",
-                spec.bind_host,
-                spec.bind_port,
-                spec.remote_host,
-                spec.remote_port,
+            tunnel = await EnlinkTunnel.connect(
+                gw.hostname, gw.port, session.username, rules.token,
+                connect_ip=dial_ip, keepalive_interval=args.keepalive, dead_peer_timeout=args.dead_timeout,
             )
-        if socks_bind is not None:
-            srv = await start_socks5_server(
-                socks_bind[0], socks_bind[1], lambda: active_tunnel[0], campus_dns
+            backoff = 1.0
+            await ctrl.update_user_session(
+                session, virtual_ipv4=str(tunnel.config.ipv4), virtual_ipv6=str(tunnel.config.ipv6 or ""),
+                gateway=f"{gw.hostname}:{gw.port}",
             )
-            servers.append(srv)
-            logger.info("SOCKS5 proxy listening on %s:%d", socks_bind[0], socks_bind[1])
+            await serve_tunnel(tunnel)
+            if stop.is_set():
+                return 0
+            logger.warning("Gateway closed the tunnel stream.")
+        except TunnelAuthError as exc:
+            logger.error("Gateway rejected session token (%s): %s", exc.code, exc)
+            return 1
+        except (OSError, EOFError, TunnelTimeoutError) as exc:
+            if stop.is_set():
+                return 0
+            logger.warning("Tunnel interrupted: %s", exc)
+        finally:
+            if tunnel is not None:
+                await tunnel.close()
 
-        backoff = 1.0
-        while not stop_event.is_set():
-            try:
-                async def on_ready(cfg: SessionConfig) -> None:
-                    nonlocal backoff
-                    backoff = 1.0
-                    logger.info(
-                        "Userspace tunnel active -> local=%s mask=%s gw=%s (zero TUN/FlClash conflict)",
-                        cfg.ipv4,
-                        cfg.netmask or "-",
-                        cfg.gateway_ipv4 or "-",
-                    )
-                    await controller.update_user_session(
-                        session,
-                        virtual_ipv4=str(cfg.ipv4),
-                        virtual_ipv6=str(cfg.ipv6 or ""),
-                        gateway=f"{gw.hostname}:{gw.port}",
-                    )
+        if args.no_reconnect:
+            return 1
+        if gw.gateway_id and not await ctrl.check_gateways(session, [gw.gateway_id]):
+            logger.error("Session is no longer active on controller; please log in again.")
+            return 1
 
-                tunnel = await UserspaceTunnel.connect(
-                    gw.hostname,
-                    gw.port,
-                    session.username,
-                    rules.token,
-                    connect_ip=dial_ip,
-                    keepalive_interval=args.keepalive,
-                    dead_peer_timeout=args.dead_timeout,
-                    on_session_ready=on_ready,
-                )
-                active_tunnel[0] = tunnel
-                try:
-                    wait_closed = asyncio.create_task(tunnel.wait_closed())
-                    wait_stop = asyncio.create_task(stop_event.wait())
-                    done, pending = await asyncio.wait(
-                        (wait_closed, wait_stop), return_when=asyncio.FIRST_COMPLETED
-                    )
-                    for p in pending:
-                        p.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
-                    if stop_event.is_set():
-                        break
-                    if tunnel.error is not None:
-                        logger.warning("Userspace tunnel interrupted: %s", tunnel.error)
-                    else:
-                        logger.warning("Gateway closed the userspace tunnel.")
-                finally:
-                    active_tunnel[0] = None
-                    await tunnel.close()
-            except TunnelAuthError as exc:
-                logger.error("Gateway rejected session token (%s): %s", exc.code, exc)
-                return 1
-            except (OSError, EOFError, TunnelTimeoutError) as exc:
-                if stop_event.is_set():
-                    break
-                logger.warning("Userspace tunnel connect failed: %s", exc)
-
-            if args.no_reconnect:
-                return 1
-
-            if gw.gateway_id:
-                active = await controller.check_gateways(session, [gw.gateway_id])
-                if not active:
-                    logger.error("Controller reports session is no longer active; please log in again.")
-                    return 1
-
-            logger.info("Reconnecting in %.0fs...", backoff)
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=backoff)
-                break
-            except TimeoutError:
-                pass
+        logger.info("Reconnecting in %.0fs...", backoff)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=backoff)
+            return 0
+        except TimeoutError:
             backoff = min(backoff * 2.0, 15.0)
-    finally:
-        for srv in servers:
-            srv.close()
-        if servers:
-            await asyncio.gather(*(srv.wait_closed() for srv in servers), return_exceptions=True)
-        logger.info("Closing session and logging out...")
-        await controller.logout(session)
-
     return 0
+
+
+async def _run_command(args: argparse.Namespace) -> int:
+    _warn_fake_ip(args.gateway, args.gateway_ip)
+    ctrl = EnlinkController(args.gateway, args.port, connect_ip=args.gateway_ip)
+
+    if args.command == "check":
+        ch = await ctrl.generate_key()
+        logger.info("Controller reachable via verified TLS (%s:%d%s); generateKey OK (key_len=%d).",
+                    args.gateway, args.port, f" via {args.gateway_ip}" if args.gateway_ip else "", len(ch.aes_key))
+        return 0
+
+    if args.command == "connect":
+        if not args.dry_run and not args.target:
+            raise ValueError("Specify at least one --target IPv4/CIDR, or pass --dry-run")
+        if not args.dry_run and sys.platform != "linux":
+            raise OSError(f"TUN mode requires Linux; on {sys.platform}, use `nuist-vpn proxy` or `connect --dry-run`")
+        targets = normalize_targets(args.target) if args.target else ()
+    else:
+        if not args.forward and not args.socks:
+            raise ValueError("Specify at least one -L/--forward or -D/--socks")
+        forward_specs = [parse_forward_spec(s) for s in args.forward]
+        socks_bind = parse_bind_address(args.socks) if args.socks else None
+
+    session, rules = await _login(ctrl, args)
+    gw = rules.gateways[0]
+    logger.info("Authenticated as %s (%s). Gateway: %s:%d (direct_ip=%s, dns=%s)",
+                session.display_name, session.username, gw.hostname, gw.port, gw.direct_ip or "auto", gw.dns or "none")
+
+    try:
+        if args.command == "connect" and args.dry_run:
+            dial_ip = args.gateway_ip or (gw.direct_ip if detect_fake_ip(gw.hostname) else None)
+            cfg, acked = await EnlinkTunnel.probe(gw.hostname, gw.port, session.username, rules.token, connect_ip=dial_ip)
+            logger.info("TLS handshake OK -> ipv4=%s mask=%s gw=%s dns=%s ipv6=%s keepalive_reply=%s",
+                        cfg.ipv4, cfg.netmask or "-", cfg.gateway_ipv4 or "-", cfg.dns_ipv4 or "-", cfg.ipv6 or "-",
+                        "yes" if acked else "no")
+            return 0
+
+        stop = asyncio.Event()
+        _install_stop_signals(stop)
+
+        if args.command == "connect":
+            async def serve_tun(tunnel: EnlinkTunnel) -> None:
+                async def on_ready(cfg, iface: str) -> None:
+                    logger.info("TUN %s up -> local=%s routes=%s", iface, cfg.ipv4, ", ".join(map(str, targets)))
+                await run_tun_on_tunnel(
+                    tunnel, targets, mtu=args.mtu, policy_route=not args.no_policy_route, on_ready=on_ready, stop_event=stop
+                )
+            return await _supervise(args, ctrl, session, rules, stop, serve_tun)
+
+        # `proxy` mode
+        campus_dns = IPv4Address(gw.dns) if gw.dns else None
+        active_stack: list[UserspaceNetStack | None] = [None]
+        servers: list[asyncio.Server] = []
+        try:
+            for spec in forward_specs:
+                servers.append(await start_tcp_forwarder(spec, lambda: active_stack[0], campus_dns))
+                logger.info("TCP forward %s:%d -> %s:%d", spec.bind_host, spec.bind_port, spec.remote_host, spec.remote_port)
+            if socks_bind:
+                servers.append(await start_socks5_server(socks_bind[0], socks_bind[1], lambda: active_stack[0], campus_dns))
+                logger.info("SOCKS5 proxy listening on %s:%d", socks_bind[0], socks_bind[1])
+
+            async def serve_proxy(tunnel: EnlinkTunnel) -> None:
+                stack = UserspaceNetStack(tunnel.config.ipv4, tunnel.send_ipv4)
+                active_stack[0] = stack
+                logger.info("Userspace tunnel active -> local=%s (zero TUN/FlClash conflict)", tunnel.config.ipv4)
+                try:
+                    await tunnel.run(stack.handle_ipv4, stop_event=stop, extra_coros=(stack.timer_loop(),))
+                finally:
+                    active_stack[0] = None
+                    stack.close_all()
+
+            return await _supervise(args, ctrl, session, rules, stop, serve_proxy)
+        finally:
+            for s in servers:
+                s.close()
+            if servers:
+                await asyncio.gather(*(s.wait_closed() for s in servers), return_exceptions=True)
+    finally:
+        logger.info("Logging out...")
+        await ctrl.logout(session)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    _configure_logging(args.verbose)
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%H:%M:%S",
+    )
     try:
-        if args.command == "check":
-            return asyncio.run(_cmd_check(args))
-        if args.command == "connect":
-            return asyncio.run(_cmd_connect(args))
-        if args.command == "proxy":
-            return asyncio.run(_cmd_proxy(args))
-        parser.error(f"Unknown command: {args.command}")
+        return asyncio.run(_run_command(args))
     except KeyboardInterrupt:
         return 130
     except (ControllerError, ValueError, OSError, PermissionError) as exc:
         logger.error("%s", exc)
         return 1
-    return 0

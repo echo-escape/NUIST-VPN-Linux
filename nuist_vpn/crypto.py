@@ -1,123 +1,76 @@
-"""Pure-Python AES-128-CBC + PKCS#7 used for Enlink controller password encryption.
-
-Keeping this self-contained avoids third-party crypto dependencies on Arch Linux
-(where PEP 668 blocks global pip installs). It is only invoked once per login on
-a short password string, so performance is sub-millisecond.
-"""
+"""Pure-Python AES-128-CBC + PKCS#7 for Enlink login password encryption."""
 
 from __future__ import annotations
 
 import base64
 
-_BLOCK_SIZE = 16
-
-# FIPS-197 Figure 7: Forward S-box
-_SBOX = (
-    0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
-    0xCA, 0x82, 0xC9, 0x7D, 0xFA, 0x59, 0x47, 0xF0, 0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0,
-    0xB7, 0xFD, 0x93, 0x26, 0x36, 0x3F, 0xF7, 0xCC, 0x34, 0xA5, 0xE5, 0xF1, 0x71, 0xD8, 0x31, 0x15,
-    0x04, 0xC7, 0x23, 0xC3, 0x18, 0x96, 0x05, 0x9A, 0x07, 0x12, 0x80, 0xE2, 0xEB, 0x27, 0xB2, 0x75,
-    0x09, 0x83, 0x2C, 0x1A, 0x1B, 0x6E, 0x5A, 0xA0, 0x52, 0x3B, 0xD6, 0xB3, 0x29, 0xE3, 0x2F, 0x84,
-    0x53, 0xD1, 0x00, 0xED, 0x20, 0xFC, 0xB1, 0x5B, 0x6A, 0xCB, 0xBE, 0x39, 0x4A, 0x4C, 0x58, 0xCF,
-    0xD0, 0xEF, 0xAA, 0xFB, 0x43, 0x4D, 0x33, 0x85, 0x45, 0xF9, 0x02, 0x7F, 0x50, 0x3C, 0x9F, 0xA8,
-    0x51, 0xA3, 0x40, 0x8F, 0x92, 0x9D, 0x38, 0xF5, 0xBC, 0xB6, 0xDA, 0x21, 0x10, 0xFF, 0xF3, 0xD2,
-    0xCD, 0x0C, 0x13, 0xEC, 0x5F, 0x97, 0x44, 0x17, 0xC4, 0xA7, 0x7E, 0x3D, 0x64, 0x5D, 0x19, 0x73,
-    0x60, 0x81, 0x4F, 0xDC, 0x22, 0x2A, 0x90, 0x88, 0x46, 0xEE, 0xB8, 0x14, 0xDE, 0x5E, 0x0B, 0xDB,
-    0xE0, 0x32, 0x3A, 0x0A, 0x49, 0x06, 0x24, 0x5C, 0xC2, 0xD3, 0xAC, 0x62, 0x91, 0x95, 0xE4, 0x79,
-    0xE7, 0xC8, 0x37, 0x6D, 0x8D, 0xD5, 0x4E, 0xA9, 0x6C, 0x56, 0xF4, 0xEA, 0x65, 0x7A, 0xAE, 0x08,
-    0xBA, 0x78, 0x25, 0x2E, 0x1C, 0xA6, 0xB4, 0xC6, 0xE8, 0xDD, 0x74, 0x1F, 0x4B, 0xBD, 0x8B, 0x8A,
-    0x70, 0x3E, 0xB5, 0x66, 0x48, 0x03, 0xF6, 0x0E, 0x61, 0x35, 0x57, 0xB9, 0x86, 0xC1, 0x1D, 0x9E,
-    0xE1, 0xF8, 0x98, 0x11, 0x69, 0xD9, 0x8E, 0x94, 0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF,
-    0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
+_SBOX = bytes.fromhex(
+    "637c777bf26b6fc53001672bfed7ab76ca82c97dfa5947f0add4a2af9ca472c0"
+    "b7fd9326363ff7cc34a5e5f171d8311504c723c31896059a071280e2eb27b275"
+    "09832c1a1b6e5aa0523bd6b329e32f8453d100ed20fcb15b6acbbe394a4c58cf"
+    "d0efaafb434d338545f9027f503c9fa851a3408f929d38f5bcb6da2110fff3d2"
+    "cd0c13ec5f974417c4a77e3d645d197360814fdc222a908846eeb814de5e0bdb"
+    "e0323a0a4906245cc2d3ac629195e479e7c8376d8dd54ea96c56f4ea657aae08"
+    "ba78252e1ca6b4c6e8dd741f4bbd8b8a703eb5664803f60e613557b986c11d9e"
+    "e1f8981169d98e949b1e87e9ce5528df8ca1890dbfe6426841992d0fb054bb16"
 )
-
-# Round constants for AES-128 (10 rounds)
 _RCON = (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36)
+_SHIFT = (0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11)
 
 
 def _xtime(a: int) -> int:
-    return ((a << 1) ^ 0x1B) & 0xFF if (a & 0x80) else (a << 1)
+    return ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else a << 1
 
 
-def _expand_key_128(key: bytes) -> list[bytes]:
-    if len(key) != 16:
-        raise ValueError(f"AES-128 requires a 16-byte key, got {len(key)} bytes")
-    words = [list(key[i : i + 4]) for i in range(0, 16, 4)]
+def _expand_key(key: bytes) -> list[bytes]:
+    w = [list(key[i : i + 4]) for i in range(0, 16, 4)]
     for i in range(4, 44):
-        temp = list(words[i - 1])
+        t = w[i - 1]
         if i % 4 == 0:
-            temp = [_SBOX[temp[1]] ^ _RCON[i // 4 - 1], _SBOX[temp[2]], _SBOX[temp[3]], _SBOX[temp[0]]]
-        prev = words[i - 4]
-        words.append([prev[j] ^ temp[j] for j in range(4)])
-    return [bytes(words[r * 4] + words[r * 4 + 1] + words[r * 4 + 2] + words[r * 4 + 3]) for r in range(11)]
+            t = [_SBOX[t[1]] ^ _RCON[i // 4 - 1], _SBOX[t[2]], _SBOX[t[3]], _SBOX[t[0]]]
+        w.append([w[i - 4][j] ^ t[j] for j in range(4)])
+    return [bytes(sum(w[r * 4 : r * 4 + 4], [])) for r in range(11)]
 
 
-def _encrypt_block_128(block: bytes, round_keys: list[bytes]) -> bytes:
-    # State is column-major: index = 4 * col + row
-    s = [block[i] ^ round_keys[0][i] for i in range(16)]
-
+def _encrypt_block(block: bytes, rks: list[bytes]) -> bytes:
+    s = [a ^ b for a, b in zip(block, rks[0])]
     for rnd in range(1, 11):
-        # SubBytes
-        s = [_SBOX[b] for b in s]
-        # ShiftRows
-        s = [
-            s[0], s[5], s[10], s[15],
-            s[4], s[9], s[14], s[3],
-            s[8], s[13], s[2], s[7],
-            s[12], s[1], s[6], s[11],
-        ]
-        # MixColumns (all rounds except final round 10)
+        s = [_SBOX[s[i]] for i in _SHIFT]
         if rnd < 10:
-            mixed = [0] * 16
-            for col in range(0, 16, 4):
-                a0, a1, a2, a3 = s[col], s[col + 1], s[col + 2], s[col + 3]
-                t = a0 ^ a1 ^ a2 ^ a3
-                mixed[col] = a0 ^ t ^ _xtime(a0 ^ a1)
-                mixed[col + 1] = a1 ^ t ^ _xtime(a1 ^ a2)
-                mixed[col + 2] = a2 ^ t ^ _xtime(a2 ^ a3)
-                mixed[col + 3] = a3 ^ t ^ _xtime(a3 ^ a0)
-            s = mixed
-        # AddRoundKey
-        rk = round_keys[rnd]
-        s = [s[i] ^ rk[i] for i in range(16)]
-
+            m = [0] * 16
+            for c in range(0, 16, 4):
+                a, b, d, e = s[c : c + 4]
+                t = a ^ b ^ d ^ e
+                m[c : c + 4] = [
+                    a ^ t ^ _xtime(a ^ b),
+                    b ^ t ^ _xtime(b ^ d),
+                    d ^ t ^ _xtime(d ^ e),
+                    e ^ t ^ _xtime(e ^ a),
+                ]
+            s = m
+        s = [a ^ b for a, b in zip(s, rks[rnd])]
     return bytes(s)
 
 
-def pkcs7_pad(data: bytes, block_size: int = _BLOCK_SIZE) -> bytes:
-    """Apply PKCS#7 padding."""
-    pad_len = block_size - (len(data) % block_size)
-    return data + bytes([pad_len]) * pad_len
+def pkcs7_pad(data: bytes, block_size: int = 16) -> bytes:
+    pad = block_size - (len(data) % block_size)
+    return data + bytes([pad]) * pad
 
 
 def aes_128_cbc_encrypt(plaintext: bytes, key: bytes, iv: bytes) -> bytes:
-    """Encrypt bytes with AES-128-CBC and PKCS#7 padding."""
-    if len(key) != _BLOCK_SIZE:
-        raise ValueError(f"AES-128 key must be 16 bytes, got {len(key)}")
-    if len(iv) != _BLOCK_SIZE:
-        raise ValueError(f"AES-128-CBC IV must be 16 bytes, got {len(iv)}")
-
-    round_keys = _expand_key_128(key)
-    padded = pkcs7_pad(plaintext, _BLOCK_SIZE)
-    out = bytearray()
-    prev = iv
-    for offset in range(0, len(padded), _BLOCK_SIZE):
-        xored = bytes(padded[offset + i] ^ prev[i] for i in range(_BLOCK_SIZE))
-        prev = _encrypt_block_128(xored, round_keys)
+    if len(key) != 16 or len(iv) != 16:
+        raise ValueError("AES-128-CBC requires 16-byte key and IV")
+    rks, prev, out = _expand_key(key), iv, bytearray()
+    padded = pkcs7_pad(plaintext)
+    for i in range(0, len(padded), 16):
+        prev = _encrypt_block(bytes(a ^ b for a, b in zip(padded[i : i + 16], prev)), rks)
         out.extend(prev)
     return bytes(out)
 
 
 def encrypt_enlink_password(password: str, key_str: str) -> str:
-    """Encrypt a login password using Enlink's AES-128-CBC scheme.
-
-    The controller's `/enlink/api/client/auth/generateKey` returns a 16-byte ASCII key.
-    SwordAgent encrypts the UTF-8 password with AES-128-CBC (PKCS#7 padding),
-    using `key` as the AES key and the reversed `key` bytes as the IV, then Base64-encodes.
-    """
+    """Encrypt login password with AES-128-CBC (PKCS#7) using reversed key as IV."""
     key = key_str.encode("utf-8")
-    if len(key) != _BLOCK_SIZE:
+    if len(key) != 16:
         raise ValueError(f"Enlink session key must be 16 UTF-8 bytes, got {len(key)}")
-    iv = key[::-1]
-    ciphertext = aes_128_cbc_encrypt(password.encode("utf-8"), key, iv)
-    return base64.b64encode(ciphertext).decode("ascii")
+    return base64.b64encode(aes_128_cbc_encrypt(password.encode("utf-8"), key, key[::-1])).decode("ascii")

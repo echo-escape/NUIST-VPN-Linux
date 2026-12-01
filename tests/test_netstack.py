@@ -245,17 +245,10 @@ class NetStackAndProxyTests(unittest.IsolatedAsyncioTestCase):
         stack = UserspaceNetStack(_LOCAL_IP, lambda pkt: peer_holder[0].on_client_packet(pkt))
         peer_holder.append(_MockEchoPeer(stack))
 
-        # Minimal shim matching UserspaceTunnel's open_tcp / resolve_a interface
-        class _TunnelShim:
-            open_tcp = staticmethod(stack.open_tcp)
-            resolve_a = staticmethod(stack.resolve_a)
-
-        tunnel_shim = _TunnelShim()
-
         # 1. Test `-L` TCP forwarder
         fwd_srv = await start_tcp_forwarder(
             ForwardSpec("127.0.0.1", 0, "ssh.nuist.edu.cn", 22),
-            lambda: tunnel_shim,  # type: ignore[arg-type,return-value]
+            lambda: stack,
             campus_dns=_DNS_IP,
         )
         fwd_port = fwd_srv.sockets[0].getsockname()[1]
@@ -264,7 +257,7 @@ class NetStackAndProxyTests(unittest.IsolatedAsyncioTestCase):
         socks_srv = await start_socks5_server(
             "127.0.0.1",
             0,
-            lambda: tunnel_shim,  # type: ignore[arg-type,return-value]
+            lambda: stack,
             campus_dns=_DNS_IP,
         )
         socks_port = socks_srv.sockets[0].getsockname()[1]
