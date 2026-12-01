@@ -39,13 +39,13 @@ python -m nuist_vpn check
 
 如果检测到 `client.vpn.nuist.edu.cn` 被 FlClash Fake-IP 劫持，终端会自动提示，可搭配 `--gateway-ip 202.195.225.220` 或使用仓库里的 [flclash-nuist-split.js](flclash-nuist-split.js)。
 
-### 3. 测试登录但不建网卡（Windows / Linux 均可）
+### 3. 测试完整登录与 TLS 隧道握手但不建网卡（Windows / Linux 均可）
 
 ```sh
-python -m nuist_vpn connect --dry-run
+python -m nuist_vpn connect --dry-run --gateway-ip 202.195.225.220
 ```
 
-当控制器返回 `2100` 要求图形验证码时，程序会将验证码保存到 `/tmp/nuist-vpn-captcha.png` 并在支持真彩色的终端中直接显示预览，由你手动输入验证码（输入 `r` 可刷新）。
+当控制器返回 `2100` 要求图形验证码时，程序会将验证码保存到临时目录（Linux 为 `/tmp/nuist-vpn-captcha.png`，Windows 为 `%TEMP%\nuist-vpn-captcha.png`）并在支持真彩色的终端中直接显示预览，由你手动输入验证码（输入 `r` 可刷新）。随后会真实连接网关 443 完成 TLS 鉴权与一次保活回包探测，打印分配到的虚拟 IPv4/IPv6 后自动登出。
 
 ### 4. 建立隧道并 SSH 连接校内主机
 

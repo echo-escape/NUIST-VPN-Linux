@@ -34,6 +34,7 @@ from nuist_vpn.tun import (
     TunnelTimeoutError,
     connect_and_run_tunnel,
     normalize_targets,
+    probe_tls_handshake,
 )
 
 logger = logging.getLogger("nuist_vpn")
@@ -100,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_conn.add_argument(
         "--dry-run",
         action="store_true",
-        help="Only test controller login & rules fetch, then log out (works on any OS)",
+        help="Test login, rules fetch, TLS tunnel auth handshake, and logout without creating a TUN device (works on any OS)",
     )
 
     return parser
@@ -259,9 +260,35 @@ async def _cmd_connect(args: argparse.Namespace) -> int:
         rules.spa_required,
     )
 
+    dial_ip = args.gateway_ip or (gw.direct_ip if detect_fake_ip(gw.hostname) else None)
+
     if args.dry_run:
-        ok = await controller.logout(session)
-        logger.info("Dry-run complete (logout=%s).", "ok" if ok else "ignored")
+        try:
+            logger.info(
+                "Probing TLS tunnel handshake (%s:%d%s)...",
+                gw.hostname,
+                gw.port,
+                f" via {dial_ip}" if dial_ip else "",
+            )
+            cfg, keepalive_acked = await probe_tls_handshake(
+                gw.hostname,
+                gw.port,
+                session.username,
+                rules.token,
+                connect_ip=dial_ip,
+            )
+            logger.info(
+                "TLS handshake OK -> ipv4=%s mask=%s gw=%s dns=%s ipv6=%s keepalive_reply=%s",
+                cfg.ipv4,
+                cfg.netmask or "-",
+                cfg.gateway_ipv4 or "-",
+                cfg.dns_ipv4 or "-",
+                cfg.ipv6 or "-",
+                "yes" if keepalive_acked else "no",
+            )
+        finally:
+            ok = await controller.logout(session)
+            logger.info("Dry-run complete (logout=%s).", "ok" if ok else "ignored")
         return 0
 
     stop_event = asyncio.Event()
@@ -274,7 +301,6 @@ async def _cmd_connect(args: argparse.Namespace) -> int:
             except NotImplementedError:
                 pass
 
-    dial_ip = args.gateway_ip or (gw.direct_ip if detect_fake_ip(gw.hostname) else None)
     options = TunnelOptions(
         gateway_hostname=gw.hostname,
         gateway_port=gw.port,

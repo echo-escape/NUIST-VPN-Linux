@@ -158,6 +158,57 @@ def _validate_tls_stream(writer: asyncio.StreamWriter, targets: tuple[IPv4Networ
                     )
 
 
+async def probe_tls_handshake(
+    gateway_hostname: str,
+    gateway_port: int,
+    username: str,
+    token: str,
+    *,
+    connect_ip: str | None = None,
+    timeout: float = DEFAULT_CONNECT_TIMEOUT,
+    auth_attempts: int = DEFAULT_AUTH_ATTEMPTS,
+    keepalive_timeout: float = 3.0,
+    ssl_context: ssl.SSLContext | None = None,
+) -> tuple[SessionConfig, bool]:
+    """Verify TLS tunnel auth and keepalive echo without creating a TUN interface.
+
+    Works on Windows, macOS, and Linux. Returns `(session_config, keepalive_acked)`.
+    """
+    reader, writer = await open_verified_tls(
+        gateway_hostname,
+        gateway_port,
+        connect_ip=connect_ip,
+        timeout=timeout,
+        ssl_context=ssl_context,
+    )
+    try:
+        session_cfg = await authorize_tls_session(
+            reader,
+            writer,
+            username,
+            token,
+            attempts=auth_attempts,
+        )
+        keepalive_acked = False
+        if keepalive_timeout > 0:
+            writer.write(KEEPALIVE_REQUEST)
+            await writer.drain()
+            with suppress(TimeoutError, EOFError, OSError):
+                async with asyncio.timeout(keepalive_timeout):
+                    while True:
+                        frame = await read_frame_async(reader)
+                        if frame is None:
+                            break
+                        if frame.frame_type == FRAME_TYPE_KEEPALIVE_REPLY:
+                            keepalive_acked = True
+                            break
+        return session_cfg, keepalive_acked
+    finally:
+        writer.close()
+        with suppress(OSError, TimeoutError):
+            await asyncio.wait_for(writer.wait_closed(), timeout=5.0)
+
+
 async def connect_and_run_tunnel(
     options: TunnelOptions,
     username: str,

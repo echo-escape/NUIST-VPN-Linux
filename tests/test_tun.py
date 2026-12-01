@@ -18,6 +18,7 @@ from nuist_vpn.tun import (
     _relay,
     authorize_tls_session,
     normalize_targets,
+    probe_tls_handshake,
     run_linux_tunnel,
 )
 
@@ -68,6 +69,32 @@ class TunTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TunnelAuthError) as ctx:
             await authorize_tls_session(reader, writer, "alice", "tok", attempts=1)
         self.assertEqual(ctx.exception.code, "8000")
+
+    async def test_probe_tls_handshake_returns_config_and_keepalive_ack(self) -> None:
+        reader = asyncio.StreamReader()
+        writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+        reader.feed_data(_session_reply(_CLIENT, accepted=True) + _KEEPALIVE_REPLY)
+        reader.feed_eof()
+
+        with patch(
+            "nuist_vpn.tun.open_verified_tls",
+            new=AsyncMock(return_value=(reader, writer)),
+        ) as dial:
+            cfg, acked = await probe_tls_handshake(
+                "client.vpn.nuist.edu.cn",
+                443,
+                "alice",
+                "tok-1",
+                connect_ip="202.195.225.220",
+            )
+
+        dial.assert_awaited_once()
+        self.assertEqual(cfg.ipv4, _CLIENT)
+        self.assertTrue(acked)
+        self.assertEqual(writer.write.call_args_list[0].args[0], encode_auth_request("alice", "tok-1"))
+        self.assertEqual(writer.write.call_args_list[1].args[0], KEEPALIVE_REQUEST)
+        writer.close.assert_called_once_with()
+        writer.wait_closed.assert_awaited_once_with()
 
     async def test_relays_cidr_targets_and_ignores_ipv6_and_other_hosts(self) -> None:
         reader = asyncio.StreamReader()
